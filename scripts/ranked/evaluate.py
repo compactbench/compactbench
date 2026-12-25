@@ -11,8 +11,9 @@ never through a shell or an environment file.
 
 Keys:
 
-- The method's sealed key is opened inside the proxy container only, which gets the
-  season's private key for that purpose. The sandbox never sees a key.
+- The method's sealed key is opened here and handed to the proxy container, which
+  holds only that one key (never the season's private key, which opens every
+  submitter's key). The sandbox never sees a key.
 - The reader's sealed key (the submitter's Anthropic key) is opened here and given
   to the harness process only, which uses it to grade. A method on Anthropic without
   a separate reader key uses its own key for both.
@@ -23,10 +24,16 @@ Environment (secrets, set only on this step):
   process's environment once used.
 - ``COMPACTBENCH_TRACE_PUBLIC_KEY`` — maintainers' key the traces are sealed to.
 
-Writes ``results.jsonl`` (scores only, redacted — see ``compactbench.redaction`` — and
-safe to publish), ``results.sealed`` (the unredacted results), ``traces.sealed``,
-``calls.sealed`` and ``commitment.json`` to ``--out``. Nothing else from the run
+Writes ``results.jsonl`` (scores only, redacted — see ``compactbench.redaction`` — with
+the method's usage as the proxy measured it, and safe to publish), ``results.sealed``
+(the unredacted results), ``traces.sealed``, ``calls.sealed``, ``log.sealed`` (the
+harness's own output) and ``commitment.json`` to ``--out``. Nothing else from the run
 leaves its private working directory.
+
+The workflow log is public, and the harness's output can quote the method (its errors,
+its stderr, what it returned), which has seen hidden cases. So that output goes to
+``log.sealed`` only; the log gets fixed lines, and a failed run writes a fixed reason to
+``failure.txt`` for the submitter's status page.
 """
 
 from __future__ import annotations
@@ -43,7 +50,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 # Provider → (proxy route, environment the sandbox's SDK needs). The SDKs read these
@@ -142,6 +149,50 @@ def _proxy_address(name: str, network: str) -> str:
     return str(address)
 
 
+#: Fixed reasons a run can fail for, recognized in the harness's private output. Only
+#: these strings ever reach the public log or the status page.
+FAILURE_REASONS = (
+    ("sandbox timed out", "the method took too long on a compaction"),
+    ("sandbox message too large", "the method sent a reply that was too large"),
+    ("sandbox did not say hello", "the method didn't start"),
+    ("sandbox reported an invalid method name", "the method reported an invalid name or version"),
+    ("sandbox sent an invalid artifact", "the method returned an artifact that isn't valid"),
+    ("sandbox broke the protocol", "the method broke the sandbox protocol"),
+    ("method failed", "the method raised an error"),
+    ("sandbox exited", "the method's process exited"),
+)
+
+
+def failure_reason(log: str) -> str:
+    """A fixed description of why the harness failed, from its private output."""
+    for marker, reason in FAILURE_REASONS:
+        if marker in log:
+            return reason
+    return "the evaluation stopped with an error"
+
+
+def measured_usage(calls_log: Path) -> Any:
+    """The method's usage as the model proxy recorded it (``TokenUsage``)."""
+    from compactbench.contracts import TokenUsage
+
+    prompt = completion = calls = 0
+    if calls_log.exists():
+        for line in calls_log.read_text(encoding="utf-8").splitlines():
+            try:
+                parsed: object = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            record = cast(dict[str, Any], parsed)
+            if "refused" in record:
+                continue
+            prompt += int(record.get("input_tokens") or 0)
+            completion += int(record.get("output_tokens") or 0)
+            calls += 1 if 200 <= int(record.get("status") or 0) < 300 else 0
+    return TokenUsage(prompt_tokens=prompt, completion_tokens=completion, call_count=calls)
+
+
 def _seal(public_key: str, source: Path, target: Path, context: str) -> str:
     from compactbench.sealing import seal
 
@@ -211,6 +262,8 @@ def main() -> int:
     logs = work / "proxy-logs"
     logs.mkdir()
     logs.chmod(0o777)
+    harness_log = work / "harness.log"
+    harness: subprocess.CompletedProcess[bytes] | None = None
 
     proxy_argv = [
         "docker",
@@ -220,6 +273,13 @@ def main() -> int:
         proxy,
         "--network",
         "bridge",
+        "--read-only",
+        "--tmpfs",
+        "/tmp",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
         "-v",
         f"{logs}:/log",
     ]
@@ -233,24 +293,21 @@ def main() -> int:
         "--log",
         "/log/calls.jsonl",
     ]
-    proxy_env = dict(os.environ)
+    proxy_env = {k: v for k, v in os.environ.items() if not k.startswith("COMPACTBENCH_")}
     if bundle.sealed_method_key:
-        sealed_file = work / "sealed-key"
-        sealed_file.write_text(bundle.sealed_method_key, encoding="ascii")
-        sealed_file.chmod(0o644)  # read by the proxy's unprivileged user
-        proxy_argv += [
-            "-e",
-            "COMPACTBENCH_SEASON_PRIVATE_KEY",
-            "-v",
-            f"{sealed_file}:/run/sealed-key:ro",
-        ]
-        proxy_args += [
-            "--sealed-key",
-            "/run/sealed-key",
-            "--context",
-            method_key_context(season.key, bundle.id),
-        ]
-        proxy_env["COMPACTBENCH_SEASON_PRIVATE_KEY"] = private_key
+        try:
+            method_key = open_sealed(
+                private_key,
+                bundle.sealed_method_key,
+                context=method_key_context(season.key, bundle.id),
+            )
+        except SealingError:
+            print("::error::the method key doesn't open for this submission")
+            return 1
+        # Passed by name, so the value never appears in a command line.
+        proxy_argv += ["-e", "COMPACTBENCH_PROXY_KEY"]
+        proxy_env["COMPACTBENCH_PROXY_KEY"] = method_key.decode("utf-8")
+        del method_key
     else:
         # A custom endpoint that needs no key.
         proxy_args.append("--no-key")
@@ -306,14 +363,29 @@ def main() -> int:
             argv += ["--sandbox-runtime", args.runtime]
         for key, value in sdk_env.items():
             argv += ["--sandbox-env", f"{key}={value}"]
-        _run(argv, env=harness_env)
+        with harness_log.open("w", encoding="utf-8") as log:
+            harness = subprocess.run(
+                argv, env=harness_env, stdout=log, stderr=subprocess.STDOUT, check=False
+            )
     finally:
         subprocess.run(["docker", "rm", "-f", proxy], capture_output=True, check=False)
         subprocess.run(["docker", "network", "rm", network], capture_output=True, check=False)
+        _seal(trace_key, harness_log, args.out / "log.sealed", "log:" + tag)
+
+    if harness.returncode != 0:
+        log_text = harness_log.read_text(encoding="utf-8", errors="replace")
+        reason = failure_reason(log_text)
+        (args.out / "failure.txt").write_text(reason, encoding="utf-8")
+        print(f"::error::the ranked run failed: {reason} (the full log is kept privately)")
+        return 1
 
     from compactbench.redaction import redact_results
 
-    redact_results(work / "results.raw.jsonl", args.out / "results.jsonl")
+    redact_results(
+        work / "results.raw.jsonl",
+        args.out / "results.jsonl",
+        compactor_usage=measured_usage(logs / "calls.jsonl"),
+    )
     commitment = {
         "results_sha256": "sha256:"
         + hashlib.sha256((args.out / "results.jsonl").read_bytes()).hexdigest(),
