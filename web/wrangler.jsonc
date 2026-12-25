@@ -26,7 +26,11 @@
   "d1_databases": [
     { "binding": "DB", "database_name": "compactbench", "database_id": "b624f5e0-f5ab-42d5-8247-4c514d4c19ea", "migrations_dir": "migrations" }
   ],
-  "r2_buckets": [{ "binding": "BUNDLES", "bucket_name": "compactbench-submissions" }],
+  "r2_buckets": [
+    { "binding": "BUNDLES", "bucket_name": "compactbench-submissions" },
+    // Private, never public: each finished ranked run's sealed traces and results.
+    { "binding": "ARCHIVE", "bucket_name": "compactbench-archive" }
+  ],
   // Contact form email, enabled at launch once Email Routing is on and the maintainer's
   // address is verified there (LAUNCH.md). The address itself is the CONTACT_TO secret.
   "send_email": [{ "name": "SEND_EMAIL" }],
@@ -36,11 +40,11 @@
     "SEASON_KEY": "s1",
     "SEASON_PUBLIC_KEY": "NskQUCXvaDfd2p3MGdAjEeCkS8m_AjDTvS8HWNG2SgY",
     "OIDC_AUDIENCE": "https://compactbench.com",
-    "SUBMISSIONS_OPEN": "false",
-    // GitHub logins that may submit while submissions are closed (the launch smoke test).
-    "SUBMISSIONS_EARLY_ACCESS": "UsernameLoad",
-    "LIMIT_PER_WEEK": "2",
-    "LIMIT_PER_DAY": "20",
+    "SUBMISSIONS_OPEN": "true",
+    "LIMIT_PER_WEEK": "5",
+    "LIMIT_PER_DAY": "50",
+    // Ranked submissions need a GitHub account at least this many days old ("0" turns it off).
+    "MIN_ACCOUNT_AGE_DAYS": "14",
     // The contact form sends from this address on our domain; where it goes is the
     // CONTACT_TO secret (wrangler secret put CONTACT_TO), never written here.
     "CONTACT_FROM": "contact@compactbench.com",
@@ -50,6 +54,7 @@
     "HF_DATASET": "compactbench/compactbench",
     "PYPI_PACKAGE": "compactbench"
   },
-  // Daily report at 14:00 UTC (8am Central).
-  "triggers": { "crons": ["0 14 * * *"] }
+  // Hourly: close ranked runs that stopped reporting. Daily at 14:00 UTC (8am Central): the
+  // owner's report (worker/index.ts matches this exact string).
+  "triggers": { "crons": ["0 * * * *", "0 14 * * *"] }
 }

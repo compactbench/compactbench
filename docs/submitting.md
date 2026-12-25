@@ -1,10 +1,5 @@
 # Submitting to the leaderboard
 
-!!! note "Opening soon"
-    Ranked submissions open with the launch of compactbench.com. Everything below describes
-    how it will work; until then, develop against the public `practice` suite and check
-    your runs with `compactbench qualify`.
-
 Ranked scores come from a **hidden Elite set** that is generated fresh for every ranked
 run, at the same difficulty as the public `practice` suite: mixed sessions in private
 worlds. There is nothing fixed to memorize, and what you see in your own provider logs
@@ -84,9 +79,10 @@ You get a status link. A run takes about an hour:
 
 ## Limits
 
-To keep runs fair and the queue moving: one run in progress per account, at most two ranked
-runs per account per week, and a daily cap across everyone. Resubmitting a method replaces
-its leaderboard row.
+To keep runs fair and the queue moving: one run in progress per account, at most five ranked
+runs per account per week, and a daily cap across everyone. Ranked runs need a GitHub account at
+least 14 days old. A run that never starts doesn't count, and a run that stops reporting for
+8 hours is closed so you can submit again. Resubmitting a method replaces its leaderboard row.
 
 ## Rules
 

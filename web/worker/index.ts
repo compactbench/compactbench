@@ -3,16 +3,21 @@
 import { type ApiEnv, handleApi } from "./api.ts";
 import { EmailMessage } from "cloudflare:email";
 import selftest from "../src/generated/selftest.json" with { type: "json" };
-import { type Data, handleHttp } from "./mcp.ts";
+import { type Data, handleHttp, mcpEvents } from "./mcp.ts";
 import { buildDailyReport, dayOf, rawReport, type ReportEnv } from "./report.ts";
 import type { SelfTestData } from "./selftest.ts";
 import { secured } from "./security.ts";
-import { CloudflareStore, D1ContactLog, D1StatsStore, type D1, type R2 } from "./store.ts";
+import { CloudflareStore, D1ContactLog, D1StatsStore, STALE_AFTER_MS, STALE_MESSAGE, type D1, type R2 } from "./store.ts";
+
+/** Must match the daily entry in wrangler.jsonc's crons. */
+const DAILY_REPORT_CRON = "0 14 * * *";
 
 interface Env extends ApiEnv, ReportEnv {
   ASSETS: { fetch: (request: Request | string) => Promise<Response> };
   DB: D1;
   BUNDLES: R2;
+  /** Private: each finished ranked run's sealed traces and results. */
+  ARCHIVE?: R2;
   /** Cloudflare Email Routing binding, added at launch (see LAUNCH.md). */
   SEND_EMAIL?: { send(message: EmailMessage): Promise<void> };
   REPORT_FROM?: string;
@@ -29,23 +34,6 @@ function eventFor(request: Request, path: string, status: number): string | null
   if (path === "/auth/callback" && status === 302) return "signin";
   if (path === "/api/me/submissions" && status === 200) return "my_runs";
   return null;
-}
-
-/** MCP counters: sessions and each tool called, read from the JSON-RPC body. */
-async function mcpEvents(request: Request): Promise<string[]> {
-  try {
-    const body = (await request.clone().json()) as unknown;
-    const messages = (Array.isArray(body) ? body : [body]) as { method?: string; params?: { name?: string } }[];
-    return messages.flatMap((m) => {
-      if (m?.method === "initialize") return ["mcp_session"];
-      if (m?.method === "tools/call" && typeof m.params?.name === "string" && /^[a-z_]{1,40}$/.test(m.params.name)) {
-        return [`mcp_tool:${m.params.name}`, ...(m.params.name === "selftest_score" ? ["selftest_score"] : [])];
-      }
-      return [];
-    });
-  } catch {
-    return [];
-  }
 }
 
 export default {
@@ -78,7 +66,7 @@ export default {
     }
     const mail = env.SEND_EMAIL;
     const api = await handleApi(request, env, {
-      store: new CloudflareStore(env.DB, env.BUNDLES),
+      store: new CloudflareStore(env.DB, env.BUNDLES, env.ARCHIVE),
       contactLog: new D1ContactLog(env.DB),
       sendMail: mail ? (raw, from, to) => mail.send(new EmailMessage(from, to, raw)) : undefined,
     });
@@ -91,12 +79,16 @@ export default {
     return secured(await env.ASSETS.fetch(request), false);
   },
 
-  /** The owner's daily report (cron in wrangler.jsonc). Needs email set up, like the contact form. */
-  async scheduled(_controller: unknown, env: Env, ctx: Ctx): Promise<void> {
+  /** Crons in wrangler.jsonc: every hour, close ranked runs that stopped reporting; once a day,
+   *  the owner's report (needs email set up, like the contact form). */
+  async scheduled(controller: { cron?: string }, env: Env, ctx: Ctx): Promise<void> {
+    const now = new Date();
+    const store = new CloudflareStore(env.DB, env.BUNDLES, env.ARCHIVE);
+    ctx.waitUntil(store.expireStale(new Date(now.getTime() - STALE_AFTER_MS).toISOString(), STALE_MESSAGE));
+    if (controller.cron !== DAILY_REPORT_CRON) return;
     const mail = env.SEND_EMAIL;
     const from = env.REPORT_FROM ?? env.CONTACT_FROM;
     if (!mail || !env.CONTACT_TO || !from) return;
-    const now = new Date();
     ctx.waitUntil(
       (async () => {
         const report = await buildDailyReport(env, new D1StatsStore(env.DB), now, fetch);

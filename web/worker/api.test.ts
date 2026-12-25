@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { type ApiEnv, handleApi } from "./api.ts";
-import { MemoryStore } from "./store.ts";
+import { MemoryStore, STALE_AFTER_MS, STALE_MESSAGE, type SubmissionRecord } from "./store.ts";
 
 const ORIGIN = "https://compactbench.test";
 
@@ -34,11 +34,13 @@ async function setup(overrides: Partial<ApiEnv> = {}) {
   const store = new MemoryStore();
   const { jwk, sign } = await oidc();
   const dispatched: string[] = [];
+  const github = { dispatchStatus: 204, createdAt: "2015-01-01T00:00:00Z" as string | undefined };
   const fetcher = (async (input: string | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.includes("login/oauth/access_token")) return Response.json({ access_token: "gho_x" });
-    if (url === "https://api.github.com/user") return Response.json({ login: "alice", id: 42 });
+    if (url === "https://api.github.com/user") return Response.json({ login: "alice", id: 42, created_at: github.createdAt });
     if (url.endsWith("/dispatches")) {
+      if (github.dispatchStatus !== 204) return new Response(null, { status: github.dispatchStatus });
       dispatched.push(JSON.parse(String(init?.body)).inputs.submission_id);
       return new Response(null, { status: 204 });
     }
@@ -80,7 +82,7 @@ async function setup(overrides: Partial<ApiEnv> = {}) {
       exp: Math.floor(Date.now() / 1000) + 300,
       ...extra,
     });
-  return { store, env, call, signIn, dispatched, workflowToken };
+  return { store, env, call, signIn, dispatched, workflowToken, github };
 }
 
 const form = {
@@ -139,6 +141,22 @@ test("a submission is sealed, stored, rate-limited and dispatched", async () => 
   const view = (await status.json()) as Record<string, unknown>;
   assert.equal(view.status, "queued");
   assert.equal(view.github_id, undefined);
+});
+
+test("a submission that can't be started is forgotten and doesn't count", async () => {
+  const { call, signIn, store, dispatched, github } = await setup({ LIMIT_PER_WEEK: "1" });
+  const session = await signIn();
+  github.dispatchStatus = 401;
+  const failed = await call("/api/submissions", post(session, form));
+  assert.equal(failed.status, 503);
+  assert.match(((await failed.json()) as { error: string }).error, /doesn't count/);
+  assert.equal(store.records.size, 0, "no record");
+  assert.equal(store.bundles.size, 0, "no sealed keys left behind");
+
+  github.dispatchStatus = 204;
+  const retried = await call("/api/submissions", post(session, form));
+  assert.equal(retried.status, 201, "neither in progress nor counted toward the week");
+  assert.equal(dispatched.length, 1);
 });
 
 test("validation and the kill switch", async () => {
@@ -200,6 +218,30 @@ test("internal endpoints accept only the evaluate workflow on main", async () =>
   const view = (await (await call(`/api/submissions/${id}`)).json()) as { status: string; score: number };
   assert.equal(view.status, "published");
   assert.equal(view.score, 0.42);
+});
+
+test("a finished run's sealed files go to the private archive, only from the evaluate workflow", async () => {
+  const { call, signIn, workflowToken, store } = await setup();
+  const session = await signIn();
+  const { id } = (await (await call("/api/submissions", post(session, form))).json()) as { id: string };
+  const put = async (name: string, body: BodyInit, token: string | null, target = id) =>
+    call(`/api/internal/archive/${target}/${name}`, {
+      method: "PUT",
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      body,
+    });
+  const sealed = new Uint8Array([1, 2, 3, 4]);
+
+  assert.equal((await put("traces.sealed", sealed, null)).status, 403);
+  assert.equal((await put("traces.sealed", sealed, await workflowToken({ ref: "refs/heads/feature" }))).status, 403);
+  assert.equal((await put("traces.sealed", sealed, await workflowToken(), "aaaaaaaaaaaaaaaa")).status, 404);
+  assert.equal((await put("bundle.json", sealed, await workflowToken())).status, 400);
+  assert.equal((await put("traces.sealed", new Uint8Array(), await workflowToken())).status, 400);
+  assert.equal(store.archived.size, 0);
+
+  const ok = await put("traces.sealed", sealed, await workflowToken());
+  assert.equal(ok.status, 200);
+  assert.deepEqual(new Uint8Array(store.archived.get(`runs/s1/${id}/traces.sealed`)!), sealed);
 });
 
 test("a reference-method submission runs a built-in on the submitter's model, with no code", async () => {
@@ -276,4 +318,55 @@ test("without its secrets, sign-in says so instead of failing", async () => {
   const response = await call("/auth/github");
   assert.equal(response.status, 503);
   assert.match(await response.text(), /isn't set up/);
+});
+
+test("a run that stops reporting is closed after the stale window, so its submitter can submit again", async () => {
+  const store = new MemoryStore();
+  const now = Date.parse("2026-11-17T12:00:00Z");
+  const at = (ms: number) => new Date(now - ms).toISOString();
+  const record = (id: string, status: SubmissionRecord["status"], updated: string): SubmissionRecord => ({
+    id, github_id: 7, handle: "bob", method_name: "m", method_version: "1.0.0", provider: "anthropic",
+    model: "claude-haiku-5-5", model_label: null, status, message: null, score: null,
+    created_at: updated, updated_at: updated,
+  });
+  await store.insert(record("stuck", "running", at(STALE_AFTER_MS + 60_000)), "{}");
+  await store.insert(record("busy", "running", at(STALE_AFTER_MS - 60_000)), "{}");
+  await store.insert(record("done", "published", at(STALE_AFTER_MS * 3)), "{}");
+  const closed = await store.expireStale(at(STALE_AFTER_MS), STALE_MESSAGE);
+  assert.equal(closed, 1);
+  assert.equal((await store.get("stuck"))?.status, "failed");
+  assert.equal((await store.get("stuck"))?.message, STALE_MESSAGE);
+  assert.equal((await store.get("busy"))?.status, "running", "a run inside the window is left alone");
+  assert.equal((await store.get("done"))?.status, "published", "finished runs are never touched");
+});
+
+test("parallel submissions from one account can't get past the limits together", async () => {
+  const { call, signIn, store, dispatched } = await setup();
+  const session = await signIn();
+  const replies = await Promise.all(Array.from({ length: 12 }, () => call("/api/submissions", post(session, form))));
+  const statuses = replies.map((r) => r.status).sort();
+  assert.deepEqual(statuses, [201, ...Array(11).fill(429)], "one run in progress per account, however the requests race");
+  assert.equal(dispatched.length, 1);
+  assert.equal(await store.activeForUser(42), 1);
+});
+
+test("ranked submissions need a GitHub account of the minimum age", async () => {
+  const { call, signIn, github } = await setup({ MIN_ACCOUNT_AGE_DAYS: "14" });
+  github.createdAt = new Date(Date.now() - 3 * 86_400_000).toISOString();
+  const young = await signIn();
+  const refused = await call("/api/submissions", post(young, form));
+  assert.equal(refused.status, 403);
+  assert.match(((await refused.json()) as { error: string }).error, /at least 14 days old/);
+  github.createdAt = undefined;
+  assert.equal((await call("/api/submissions", post(await signIn(), form))).status, 403, "an unknown age is refused too");
+  github.createdAt = "2020-05-01T00:00:00Z";
+  assert.equal((await call("/api/submissions", post(await signIn(), form))).status, 201);
+});
+
+test("the anonymous sign-in state cookie never works as a session", async () => {
+  const { call } = await setup();
+  const start = await call("/auth/github");
+  const state = start.headers.get("Set-Cookie")!.split(";")[0]!.split("=").slice(1).join("=");
+  assert.equal((await call("/api/me", { headers: { Cookie: `cb_session=${state}` } })).status, 401);
+  assert.equal((await call("/api/submissions", post(`cb_session=${state}`, form))).status, 401);
 });

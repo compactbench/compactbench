@@ -1,5 +1,5 @@
 // The site's dynamic routes: GitHub sign-in, ranked submissions and their status, and
-// the two internal endpoints the evaluation workflow calls.
+// the internal endpoints the evaluation workflow calls.
 import { contact, ContactError, type ContactInput, type ContactLog, type SendMail } from "./contact.ts";
 import { authorizeUrl, isEvaluationWorkflow, userFromCode } from "./github.ts";
 import { cookie, readCookie, signValue, verifyValue } from "./session.ts";
@@ -20,6 +20,8 @@ export interface ApiEnv {
   SUBMISSIONS_EARLY_ACCESS?: string;
   LIMIT_PER_WEEK?: string;
   LIMIT_PER_DAY?: string;
+  /** Minimum GitHub account age, in days, for ranked submissions (default 14; "0" turns it off). */
+  MIN_ACCOUNT_AGE_DAYS?: string;
   TURNSTILE_SECRET?: string;
   /** Contact form: the maintainer's address (a secret) and the sending address on our domain. */
   CONTACT_TO?: string;
@@ -35,6 +37,12 @@ export interface Deps {
 }
 
 const SESSION = "cb_session";
+/** A finished run's files the evaluation keeps privately; nothing else is accepted. */
+export const ARCHIVE_FILES = new Set([
+  "results.sealed", "traces.sealed", "calls.sealed", "log.sealed", "commitment.json", "submission.json", "results.jsonl",
+]);
+/** Under the Workers request-body limit. */
+const MAX_ARCHIVE_BYTES = 95_000_000;
 const STATE = "cb_oauth_state";
 const json = (body: unknown, status = 200) =>
   Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
@@ -42,8 +50,24 @@ const json = (body: unknown, status = 200) =>
 /** Pages a sign-in may return to. A fixed list, so the link can't redirect anywhere else. */
 const RETURN_TO = new Set(["/submit", "/runs"]);
 
-export async function sessionUser(request: Request, env: ApiEnv) {
-  return verifyValue<{ login: string; id: number }>(env.SESSION_SECRET, readCookie(request, SESSION));
+// Each signed cookie has its own key, so the anonymous sign-in state cookie can never pass as a
+// session (or the other way round).
+const sessionKey = (env: ApiEnv) => `session:${env.SESSION_SECRET}`;
+const stateKey = (env: ApiEnv) => `oauth-state:${env.SESSION_SECRET}`;
+
+export interface SessionUser {
+  login: string;
+  id: number;
+  created_at: string | null;
+}
+
+export async function sessionUser(request: Request, env: ApiEnv): Promise<SessionUser | null> {
+  if (!env.SESSION_SECRET) return null;
+  const value = await verifyValue<Record<string, unknown>>(sessionKey(env), readCookie(request, SESSION));
+  if (!value || typeof value.login !== "string" || typeof value.id !== "number" || !Number.isInteger(value.id) || value.id < 1) {
+    return null;
+  }
+  return { login: value.login, id: value.id, created_at: typeof value.created_at === "string" ? value.created_at : null };
 }
 
 /** Returns a response for the routes this module owns, or null to fall through. */
@@ -64,13 +88,13 @@ export async function handleApi(request: Request, env: ApiEnv, deps: Deps): Prom
       status: 302,
       headers: {
         Location: authorizeUrl(env.GITHUB_CLIENT_ID, redirect, state),
-        "Set-Cookie": cookie(STATE, await signValue(env.SESSION_SECRET, { state, returnTo }, 600), 600),
+        "Set-Cookie": cookie(STATE, await signValue(stateKey(env), { state, returnTo }, 600), 600),
       },
     });
   }
 
   if (path === "/auth/callback" && request.method === "GET") {
-    const expected = await verifyValue<{ state: string; returnTo?: string }>(env.SESSION_SECRET, readCookie(request, STATE));
+    const expected = await verifyValue<{ state: string; returnTo?: string }>(stateKey(env), readCookie(request, STATE));
     const code = url.searchParams.get("code");
     if (!expected || !code || url.searchParams.get("state") !== expected.state) {
       return new Response("Sign-in expired or was tampered with. Please try again.", { status: 400 });
@@ -79,7 +103,8 @@ export async function handleApi(request: Request, env: ApiEnv, deps: Deps): Prom
     if (!user) return new Response("GitHub sign-in failed. Please try again.", { status: 400 });
     const returnTo = expected?.returnTo && RETURN_TO.has(expected.returnTo) ? expected.returnTo : "/submit";
     const headers = new Headers({ Location: returnTo });
-    headers.append("Set-Cookie", cookie(SESSION, await signValue(env.SESSION_SECRET, { ...user }, 8 * 3600), 8 * 3600));
+    const session = { login: user.login, id: user.id, created_at: user.created_at };
+    headers.append("Set-Cookie", cookie(SESSION, await signValue(sessionKey(env), session, 8 * 3600), 8 * 3600));
     headers.append("Set-Cookie", cookie(STATE, "", 0));
     return new Response(null, { status: 302, headers });
   }
@@ -153,8 +178,9 @@ export async function handleApi(request: Request, env: ApiEnv, deps: Deps): Prom
         store: deps.store,
         limits: {
           open: env.SUBMISSIONS_OPEN !== "false" || earlyAccess(env.SUBMISSIONS_EARLY_ACCESS, user.login),
-          perUserPerWeek: Number(env.LIMIT_PER_WEEK ?? 2),
-          globalPerDay: Number(env.LIMIT_PER_DAY ?? 20),
+          perUserPerWeek: Number(env.LIMIT_PER_WEEK ?? 5),
+          globalPerDay: Number(env.LIMIT_PER_DAY ?? 50),
+          minAccountAgeDays: Number(env.MIN_ACCOUNT_AGE_DAYS ?? 14),
         },
         season: env.SEASON_KEY,
         seasonPublicKey: env.SEASON_PUBLIC_KEY,
@@ -196,6 +222,24 @@ export async function handleApi(request: Request, env: ApiEnv, deps: Deps): Prom
       return json({ ok: true });
     }
   }
+
+  const archive = path.match(/^\/api\/internal\/archive\/([a-z0-9]{12,32})\/([A-Za-z0-9._-]{1,64})$/);
+  if (archive && request.method === "PUT") {
+    const token = (request.headers.get("Authorization") ?? "").replace(/^Bearer /, "") || null;
+    if (!(await isEvaluationWorkflow(token, env.GITHUB_REPO, env.OIDC_AUDIENCE, fetcher))) {
+      return json({ error: "forbidden" }, 403);
+    }
+    const id = archive[1] as string;
+    const name = archive[2] as string;
+    if (!ARCHIVE_FILES.has(name)) return json({ error: "not an archived file" }, 400);
+    if (!(await deps.store.get(id))) return json({ error: "not found" }, 404);
+    if (Number(request.headers.get("Content-Length") ?? 0) > MAX_ARCHIVE_BYTES) return json({ error: "too large" }, 413);
+    const body = await request.arrayBuffer();
+    if (body.byteLength === 0) return json({ error: "empty" }, 400);
+    if (body.byteLength > MAX_ARCHIVE_BYTES) return json({ error: "too large" }, 413);
+    await deps.store.archive(env.SEASON_KEY, id, name, body);
+    return json({ ok: true, bytes: body.byteLength });
+  }
   return null;
 }
 
@@ -219,7 +263,10 @@ async function dispatch(env: ApiEnv, id: string, fetcher: typeof fetch): Promise
       body: JSON.stringify({ ref: "main", inputs: { submission_id: id } }),
     },
   );
-  return response.status === 204;
+  if (response.status === 204) return true;
+  // The status only (never the body or the token): enough to tell an expired token from an outage.
+  console.error(`workflow dispatch failed: HTTP ${response.status}`);
+  return false;
 }
 
 async function turnstileOk(secret: string, token: unknown, request: Request, fetcher: typeof fetch): Promise<boolean> {

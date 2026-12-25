@@ -13,6 +13,8 @@ name: Evaluate submission
 #   answers this workflow on main in this repository.
 # - `build` holds no secrets. `evaluate` holds them in the `ranked-evaluation`
 #   environment. `publish` only writes data the evaluation produced, validated first.
+# - Sealed traces and raw results never become artifacts: `evaluate` sends them to the
+#   site's private archive and only redacted results and the commitment move on.
 
 on:
   workflow_dispatch:
@@ -76,10 +78,20 @@ jobs:
           docker build --pull -t cb-submission ctx
           docker save cb-submission | gzip > submission-image.tar.gz
 
+      # The image holds the method's code and this repository's artifacts are downloadable,
+      # so it travels to the evaluate job sealed to the season's public key.
+      - name: Seal the method image
+        run: |
+          uv run --project harness python harness/scripts/ranked/image.py seal \
+            submission-image.tar.gz submission-image.sealed \
+            --season harness/seasons/s1.yaml --id "$SUBMISSION_ID"
+          rm submission-image.tar.gz
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: submission-image
-          path: submission-image.tar.gz
+          path: submission-image.sealed
+          if-no-files-found: error
           retention-days: 1
 
       - name: Report a failed build
@@ -122,13 +134,27 @@ jobs:
           sudo systemctl restart docker
           docker info --format '{{json .Runtimes}}' | grep -q runsc
 
+      - name: Open the method image
+        env:
+          COMPACTBENCH_SEASON_PRIVATE_KEY: ${{ secrets.SEASON_S1_PRIVATE_KEY }}
+        run: |
+          uv run --project harness python harness/scripts/ranked/image.py open \
+            submission-image.sealed submission-image.tar.gz \
+            --season harness/seasons/s1.yaml --id "$SUBMISSION_ID"
+          rm submission-image.sealed
+
+      # The proxy installs from the lockfile (with hashes) and a wheel built here, so no
+      # dependency is resolved fresh from PyPI for the container that holds the run's key.
       - name: Load the method image and build the proxy
         run: |
           gunzip -c submission-image.tar.gz | docker load
-          mkdir -p proxy-ctx/compactbench
-          git -C harness archive HEAD | tar -x -C proxy-ctx/compactbench
+          rm submission-image.tar.gz
+          mkdir -p proxy-ctx
+          (cd harness && uv export --frozen --no-dev --extra ranked --no-emit-project \
+            --format requirements.txt -o ../proxy-ctx/requirements.txt)
+          (cd harness && uv build --wheel -o ../proxy-ctx/dist)
           cp harness/docker/proxy.Dockerfile proxy-ctx/Dockerfile
-          docker build --pull -t cb-proxy proxy-ctx
+          docker build -t cb-proxy proxy-ctx
 
       - name: Fetch the hidden suite pack
         env:
@@ -145,7 +171,10 @@ jobs:
         env:
           COMPACTBENCH_SEASON_PRIVATE_KEY: ${{ secrets.SEASON_S1_PRIVATE_KEY }}
           COMPACTBENCH_TRACE_PUBLIC_KEY: ${{ vars.TRACE_PUBLIC_KEY }}
+        # The harness's output stays private (evaluate.py seals it into out/log.sealed);
+        # this log gets fixed lines only.
         run: |
+          trap 'rm -rf "$RUNNER_TEMP/hidden" bundle.json' EXIT
           uv run --project harness python harness/scripts/ranked/site.py fetch "$SUBMISSION_ID" bundle.json
           uv run --project harness python harness/scripts/ranked/site.py status "$SUBMISSION_ID" running
           uv run --project harness python harness/scripts/ranked/evaluate.py \
@@ -156,19 +185,37 @@ jobs:
             --season harness/seasons/s1.yaml \
             --suite-pack "$RUNNER_TEMP/hidden/packs/elite_s1/pack.py" \
             --out out
-          rm -rf "$RUNNER_TEMP/hidden" bundle.json
+
+      # The sealed traces, raw results, call log and harness log go to the site's private
+      # archive and are deleted here, whether or not the upload worked (and whether or not
+      # the run succeeded): artifacts of a public repository can be downloaded, so only
+      # what publish needs is uploaded below.
+      - name: Archive the run privately
+        if: always()
+        run: |
+          uv run --project harness python harness/scripts/ranked/site.py archive "$SUBMISSION_ID" out \
+            || echo "::warning::some of the run's files weren't archived"
+          rm -f out/*.sealed
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: evaluation
-          path: out/
-          retention-days: 30
+          path: |
+            out/results.jsonl
+            out/commitment.json
+            out/submission.json
+          if-no-files-found: error
+          retention-days: 1
 
+      # out/failure.txt holds one of evaluate.py's fixed reasons, never the method's text.
       - name: Report a failed run
         if: failure()
         run: |
-          uv run --project harness python harness/scripts/ranked/site.py status "$SUBMISSION_ID" failed \
-            "The ranked run failed. Common causes: a key without credit or access to the model, or the method raising errors." || true
+          message="The ranked run failed. Common causes: a key without credit or access to the model, or the method raising errors."
+          if [ -s out/failure.txt ]; then
+            message="The ranked run failed: $(head -c 200 out/failure.txt). Check that your key has credit and access to the model, and that the method runs locally with compactbench check."
+          fi
+          uv run --project harness python harness/scripts/ranked/site.py status "$SUBMISSION_ID" failed "$message" || true
 
   publish:
     needs: evaluate
@@ -181,9 +228,9 @@ jobs:
       actions: write  # to start the site deploy
       contents: write
       id-token: write
-    concurrency:
-      group: publish-submissions
-      cancel-in-progress: false
+    # No concurrency group: GitHub keeps only one pending job per group and cancels it when
+    # another queues, which would drop a finished run. Publishes run side by side and the
+    # push below retries from the latest main instead.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
@@ -204,28 +251,36 @@ jobs:
         run: |
           uv run python scripts/ranked/site.py fetch "$SUBMISSION_ID" evaluation/bundle.json
           score="$(uv run python scripts/ranked/publish.py evaluation . --season seasons/s1.yaml)"
-          rm evaluation/bundle.json
           echo "score=$score" >> "$GITHUB_OUTPUT"
 
-      # Pushes made with this job's token don't trigger other workflows, so the
-      # leaderboard is rebuilt here and the site deploy is started explicitly.
+      # The leaderboard is rebuilt here and the site deploy started explicitly below. Another
+      # publish may push first, so each attempt starts again from the latest main, writes this
+      # submission and rebuilds the leaderboard; a push that loses the race tries again.
       - name: Rebuild the leaderboard and commit
         env:
           PUBLISH_DEPLOY_KEY: ${{ secrets.PUBLISH_DEPLOY_KEY }}
         run: |
-          uv run python scripts/rebuild_leaderboard.py
+          trap 'rm -f ~/.ssh/publish evaluation/bundle.json' EXIT
           git config user.name "compactbench-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add submissions/ docs/data/leaderboard.json
-          if git diff --cached --quiet; then echo "nothing to publish"; exit 0; fi
-          git commit -m "chore(leaderboard): publish ranked submission $SUBMISSION_ID"
-          git pull --rebase origin main
           install -m 700 -d ~/.ssh
           printf '%s\n' "$PUBLISH_DEPLOY_KEY" > ~/.ssh/publish
           chmod 600 ~/.ssh/publish
-          GIT_SSH_COMMAND="ssh -i ~/.ssh/publish -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
-            git push git@github.com:${{ github.repository }}.git HEAD:main
-          rm -f ~/.ssh/publish
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/publish -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          for attempt in 1 2 3 4 5 6; do
+            git fetch -q origin main
+            git reset -q --hard origin/main
+            uv run python scripts/ranked/publish.py evaluation . --season seasons/s1.yaml > /dev/null
+            uv run python scripts/rebuild_leaderboard.py
+            git add submissions/ docs/data/leaderboard.json
+            if git diff --cached --quiet; then echo "nothing to publish"; exit 0; fi
+            git commit -q -m "chore(leaderboard): publish ranked submission $SUBMISSION_ID"
+            if git push git@github.com:${{ github.repository }}.git HEAD:main; then exit 0; fi
+            echo "main moved on; retrying ($attempt)"
+            sleep $((attempt * 10))
+          done
+          echo "::error::couldn't push the submission after 6 attempts"
+          exit 1
 
       - name: Deploy the site
         env:
